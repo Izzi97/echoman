@@ -1,0 +1,11 @@
+echoman – a minimal multithreaded TCP echo server in C for usage on Linux systems
+
+Main Thread:
+- uses the poll(2) syscall to efficiently wait for TCP connection requests
+- spawns up to MAX_CONNECTIONS worker threads with pthread_create(3)
+- ensures connection / thread limit through blocking on global semaphore with sem_wait(3)
+
+Worker Threads:
+- use the poll(2) syscall to efficiently wait on input on their respective TCP connection sockets
+- use the splice(2) Linux syscall to efficiently copy the input data in kernel space back to the connection socket via a pipe
+- handle their own lifecycle incl. releasing all resources and notifying the main of their termination via the global semaphor with sem_post(3)
