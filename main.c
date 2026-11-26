@@ -33,23 +33,26 @@ static void * handle_connection(void *args) {
 
 	struct pollfd pfd = { .fd = hargs->conn_fd, .events = POLLIN };
 	for (;;) {
-		if (poll(&pfd, 1, -1) < 0) goto cleanup;
+		if (poll(&pfd, 1, -1) < 0) goto cleanup_pipe;
 		if (pfd.revents != POLLIN) break;
 		else {
 			ssize_t received = splice(pfd.fd, NULL, pipefd[1], NULL, SPLICE_SIZE, 0);
-			if (received < 0) goto cleanup;
+			if (received < 0) goto cleanup_pipe;
 			else if (received == 0 && close(pipefd[1]) < 0) goto cleanup;
 
 			ssize_t tosend = received;
 			do {
 				ssize_t sent = splice(pipefd[0], NULL, pfd.fd, NULL, tosend, 0);
-				if (sent < 0) goto cleanup;
+				if (sent < 0) goto cleanup_pipe;
 				else if (sent == 0 && close(pipefd[0]) < 0) goto cleanup;
 				tosend -= sent;
 			} while (tosend > 0);
 		}
 	}
 
+cleanup_pipe:
+	close(pipefd[0]);
+	close(pipefd[1]);
 cleanup:
 	close(pfd.fd);
 	printf("connection closed: %d\n", pfd.fd);
