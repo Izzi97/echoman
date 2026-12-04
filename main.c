@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -14,8 +15,10 @@
 
 #define INPUT_ADDR INADDR_LOOPBACK
 #define PORT 3000
-#define MAX_CONNECTIONS 1021 // max open fds - 3 (std{in,out,err})
+#define MAX_CONNECTIONS 1024
 #define SPLICE_SIZE 4096
+
+#define fail(reason) err(EXIT_FAILURE, reason)
 
 static sem_t sem;
 
@@ -33,49 +36,50 @@ static void * handle_connection(void *args) {
 
 	struct pollfd pfd = { .fd = hargs->conn_fd, .events = POLLIN };
 	for (;;) {
-		if (poll(&pfd, 1, -1) < 0) goto cleanup_pipe;
-		if (pfd.revents != POLLIN) break;
-		else {
-			ssize_t received = splice(pfd.fd, NULL, pipefd[1], NULL, SPLICE_SIZE, 0);
-			if (received < 0) goto cleanup_pipe;
-			else if (received == 0 && close(pipefd[1]) < 0) goto cleanup;
+		if (poll(&pfd, 1, -1) < 0 || pfd.revents != POLLIN) goto cleanup_pipe;
 
-			ssize_t tosend = received;
-			do {
-				ssize_t sent = splice(pipefd[0], NULL, pfd.fd, NULL, tosend, 0);
-				if (sent < 0) goto cleanup_pipe;
-				else if (sent == 0 && close(pipefd[0]) < 0) goto cleanup;
-				tosend -= sent;
-			} while (tosend > 0);
-		}
+		ssize_t transferred = splice(pfd.fd, NULL, pipefd[1], NULL, SPLICE_SIZE, 0);
+		if (transferred <= 0) goto cleanup_pipe;
+
+		ssize_t tosend = transferred;
+		do {
+			if ((transferred = splice(pipefd[0], NULL, pfd.fd, NULL, tosend, 0)) <= 0)
+				goto cleanup_pipe;
+
+			printf("connection %d wrote %ld bytes\n", hargs->conn_fd, transferred);
+			tosend -= transferred;
+		} while (tosend > 0);
 	}
 
 cleanup_pipe:
-	close(pipefd[0]);
 	close(pipefd[1]);
+	close(pipefd[0]);
 cleanup:
 	close(pfd.fd);
+	free(args);
 	printf("connection closed: %d\n", pfd.fd);
-	if (sem_post(&sem) != 0) err(EXIT_FAILURE, "sem_post");
+	if (sem_post(&sem) != 0) fail("sem_post");
 	return NULL;
 }
 
 int main(int argc, char *argv[]) {
 	(void)argc;
 
-	if (sem_init(&sem, 0, MAX_CONNECTIONS) == -1) err(EXIT_FAILURE, "sem_init");
+	if (sem_init(&sem, 0, MAX_CONNECTIONS) == -1)
+		fail("sem_init");
 	
 	struct pollfd server_pfd = {
 		.fd      = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0),
 		.events  = POLLIN,
 		.revents = 0,
 	};
-	if (server_pfd.fd < 0) err(EXIT_FAILURE, "socket");
+	if (server_pfd.fd < 0)
+		fail("socket");
 	const int enable = 1;
 	if (setsockopt(server_pfd.fd, SOL_SOCKET, SO_REUSEPORT, &enable, sizeof(enable)) < 0)
-		err(EXIT_FAILURE, "setsockopt");
+		fail("setsockopt");
 	if (setsockopt(server_pfd.fd, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable)) < 0)
-		err(EXIT_FAILURE, "setsockopt");
+		fail("setsockopt");
 
 	struct sockaddr_in server_addr = {
 		.sin_family = AF_INET,
@@ -83,22 +87,32 @@ int main(int argc, char *argv[]) {
 		.sin_port   = htons(PORT),
 	};
 	if (bind(server_pfd.fd, (struct sockaddr*) &server_addr, sizeof(server_addr)) < 0)
-		err(EXIT_FAILURE, "bind");
+		fail("bind");
 	if (listen(server_pfd.fd, MAX_CONNECTIONS) < 0)
-		err(EXIT_FAILURE, "listen");
+		fail("listen");
 	printf("%s listening for connections on port %d\n", argv[0], PORT);
 
+	pthread_t thread;
+	pthread_attr_t thread_attr;
+	if (pthread_attr_init(&thread_attr) != 0)
+		fail("pthread_attr_init");
+	if (pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED) != 0)
+		fail("pthread_attr_setdetachstate");
+
 	for (;;) {
-		if (poll(&server_pfd, 1, -1) < 0) err(EXIT_FAILURE, "poll");
-		if (sem_wait(&sem) != 0) err(EXIT_FAILURE, "sem_wait");
+		if (poll(&server_pfd, 1, -1) < 0)
+			fail("poll");
+		if (sem_wait(&sem) != 0)
+			fail("sem_wait");
 
-		struct handler_args args = {0};
-		if ((args.conn_fd = accept4(server_pfd.fd, &args.peer_addr, &args.peer_addr_len, SOCK_NONBLOCK)) < 0)
-			err(EXIT_FAILURE, "accept4");
+		struct handler_args *args = calloc(1, sizeof(struct handler_args));
+		if (!args)
+			fail("calloc");
+		if ((args->conn_fd = accept4(server_pfd.fd, &args->peer_addr, &args->peer_addr_len, SOCK_NONBLOCK)) < 0)
+			fail("accept4");
 
-		pthread_t thread;
-		if ((errno = pthread_create(&thread, NULL, &handle_connection, &args)) != 0)
-			err(EXIT_FAILURE, "pthread_create");
+		if ((errno = pthread_create(&thread, &thread_attr, &handle_connection, args)) != 0)
+			fail("pthread_create");
 	}
 
 	return 0;
